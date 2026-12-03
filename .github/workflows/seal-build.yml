@@ -1,0 +1,216 @@
+name: seal-build
+
+# Upstream jetty 9.4.x has no GitHub Actions CI (.github holds only dependabot,
+# stale and release-config). It builds on Jenkins (Jenkinsfile: JDK 8 + maven3,
+# `mvn -V -B -e clean install`). This workflow mirrors that on JDK 8, scoped to
+# the jetty-http artifacts (main jar + -tests jar) plus the modules whose tests
+# cover the code paths later security fixes touch:
+#   - jetty-util / jetty-io / jetty-http      (URIUtil, HttpParser, HttpURI, HttpGenerator, ...)
+#   - jetty-server                            (HttpConnectionTest, NcsaRequestLogTest, ...)
+#   - jetty-client                            (HttpSenderOverHTTP)
+#   - tests/test-integration                  (RFC2616BaseTest)
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    name: build (${{ matrix.leg }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The artifact leg: jetty-http and its upstream modules (jetty-util,
+          # jetty-jmx, jetty-io) with their full test suites.
+          - leg: http
+            deps: ""
+            modules: jetty-http
+            full: ""
+          # jetty-server full suite; its upstream modules are installed without
+          # tests first (they are tested in the http leg).
+          - leg: server
+            deps: jetty-server
+            modules: jetty-server
+            full: ""
+          # jetty-client full suite (HttpSenderOverHTTP).
+          - leg: client
+            deps: jetty-client
+            modules: jetty-client
+            full: ""
+          # tests/test-integration RFC2616 suite, run against this build's
+          # jetty-http/server/client/webapp/... jars.
+          - leg: rfc2616
+            deps: jetty-webapp,jetty-deploy,jetty-rewrite,jetty-client,apache-jsp,jetty-http2/http2-server,jetty-alpn/jetty-alpn-server
+            modules: tests/test-integration
+            full: "RFC2616*Test"
+    env:
+      MAVEN_VERSION: 3.9.11
+      MAVEN_OPTS: -Xms2g -Xmx4g -Djava.awt.headless=true
+      JAVA_TOOL_OPTIONS: -XX:-UseContainerSupport
+      LC_ALL: C.UTF-8
+      LANG: C.UTF-8
+      SKIPS: -Dmaven.javadoc.skip=true -Dcheckstyle.skip=true -Denforcer.skip=true -Dgpg.skip=true -Dlicense.skip=true -Dspotbugs.skip=true -Dpmd.skip=true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Cache Maven ${{ env.MAVEN_VERSION }}
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/apache-maven-${{ env.MAVEN_VERSION }}
+          key: apache-maven-${{ env.MAVEN_VERSION }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        run: |
+          if [ ! -x "$RUNNER_TEMP/apache-maven-${MAVEN_VERSION}/bin/mvn" ]; then
+            curl -fsSL --retry 5 --retry-all-errors "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" -o "$RUNNER_TEMP/maven.tar.gz"
+            tar xzf "$RUNNER_TEMP/maven.tar.gz" -C "$RUNNER_TEMP"
+          fi
+          echo "$RUNNER_TEMP/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Install upstream modules without tests
+        if: matrix.deps != ''
+        run: |
+          java -version
+          mvn -B -V -e --no-transfer-progress clean install -pl "${{ matrix.deps }}" -am -DskipTests $SKIPS
+
+      - name: Install test-integration parent poms and rfc2616 test webapp
+        if: matrix.leg == 'rfc2616'
+        run: |
+          mvn -B -e --no-transfer-progress install -N -f tests/pom.xml $SKIPS
+          mvn -B -e --no-transfer-progress install -N -f tests/test-webapps/pom.xml $SKIPS
+          mvn -B -e --no-transfer-progress install -f tests/test-webapps/test-webapp-rfc2616/pom.xml -DskipTests $SKIPS
+
+      - name: Build and test (mvn install)
+        run: |
+          java -version
+          mvn -version
+          FILTER=""
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            FILTER="-Dtest=${{ inputs.test-filter }} -Dsurefire.failIfNoSpecifiedTests=false"
+          elif [ -n "${{ matrix.full }}" ]; then
+            FILTER="-Dtest=${{ matrix.full }}"
+          fi
+          if [ "${{ matrix.leg }}" = "rfc2616" ]; then
+            mvn -B -V -e --no-transfer-progress install -f tests/test-integration/pom.xml $SKIPS $FILTER
+          elif [ -n "${{ matrix.deps }}" ]; then
+            mvn -B -V -e --no-transfer-progress install -pl "${{ matrix.modules }}" $SKIPS $FILTER
+          else
+            mvn -B -V -e --no-transfer-progress clean install -pl "${{ matrix.modules }}" -am $SKIPS $FILTER
+          fi
+
+      - name: Surefire summary (per-test skip reasons and totals)
+        if: always()
+        shell: python
+        run: |
+          import glob, os, re
+          import xml.etree.ElementTree as ET
+          tot = dict(tests=0, failures=0, errors=0, skipped=0)
+          per_mod = {}
+          skips, fails = [], []
+          for f in sorted(glob.glob('**/target/surefire-reports/TEST-*.xml', recursive=True)):
+              try:
+                  root = ET.parse(f).getroot()
+              except Exception as e:
+                  print('unparseable report', f, e)
+                  continue
+              mod = f.split('/target/')[0]
+              pm = per_mod.setdefault(mod, dict(tests=0, failures=0, errors=0, skipped=0))
+              for k in tot:
+                  v = int(root.get(k, 0) or 0)
+                  tot[k] += v
+                  pm[k] += v
+              for tc in root.iter('testcase'):
+                  cls, name = tc.get('classname'), tc.get('name')
+                  sk = tc.find('skipped')
+                  if sk is not None:
+                      skips.append((mod, cls, name, (sk.get('message') or '').strip()))
+                  for tag in ('failure', 'error'):
+                      el = tc.find(tag)
+                      if el is not None:
+                          fails.append((mod, cls, name, tag, (el.get('message') or '')[:300]))
+
+          SKIPPY = r'@Disabled|@Ignore|@Enabled\w*|@DisabledOn\w*|@DisabledIf\w*|@EnabledIf\w*|@EnabledOn\w*|assume|Assume'
+
+          def find_source(mod, fqcn):
+              rel = fqcn.replace('.', '/') + '.java'
+              p = os.path.join(mod, 'src/test/java', rel)
+              if os.path.exists(p):
+                  return p
+              hits = glob.glob('**/src/test/java/' + rel, recursive=True)
+              return hits[0] if hits else None
+
+          def source_reason(mod, cls, name):
+              base = re.sub(r'[\[(].*$', '', name or '').strip()
+              path = find_source(mod, (cls or '').split('$')[0])
+              if not path:
+                  return []
+              lines = open(path, encoding='utf-8', errors='replace').read().splitlines()
+              out = []
+              simple = (cls or '').split('.')[-1].split('$')[0]
+              for i, l in enumerate(lines):
+                  if re.match(r'\s*@(Disabled|Ignore|EnabledOn|DisabledOn|EnabledIf|DisabledIf)', l) and ('class ' in ''.join(lines[i:i+4])):
+                      out.append('%s class-level: %s' % (simple, l.strip()))
+              for i, l in enumerate(lines):
+                  if re.search(r'void\s+' + re.escape(base) + r'\s*\(', l):
+                      start = i
+                      while start > 0 and i - start < 8 and lines[start-1].strip().startswith(('@', '//')):
+                          start -= 1
+                      end = i + 1
+                      while end < len(lines) and end < i + 60 and '@Test' not in lines[end] and '@ParameterizedTest' not in lines[end]:
+                          end += 1
+                      for c in lines[start:end]:
+                          if re.search(SKIPPY, c):
+                              out.append('%s#%s: %s' % (simple, base, c.strip()))
+                      break
+              return list(dict.fromkeys(out))
+
+          print('=' * 72)
+          groups = {}
+          for mod, cls, name, msg in skips:
+              reasons = source_reason(mod, cls, name)
+              parts = []
+              if msg:
+                  parts.append('message: ' + msg)
+              parts += reasons
+              if not parts:
+                  parts.append('UNRESOLVED (no message and no @Disabled/assume found in source)')
+              key = (mod, cls, re.sub(r'[\[(].*$', '', name or ''), ' | '.join(parts))
+              groups[key] = groups.get(key, 0) + 1
+          print('SKIPPED TESTS (%d) - one line per test method: test [module] xN => reason' % len(skips))
+          for (mod, cls, base, reason), n in groups.items():
+              print('SKIPPED: %s#%s [%s] x%d => %s' % (cls, base, mod, n, reason))
+          print('=' * 72)
+          for mod, cls, name, tag, msg in fails:
+              print('%s: %s#%s [%s] %s' % (tag.upper(), cls, name, mod, msg))
+          for mod, pm in sorted(per_mod.items()):
+              p = pm['tests'] - pm['failures'] - pm['errors'] - pm['skipped']
+              print('MODULE %s: run=%d passed=%d failures=%d errors=%d skipped=%d'
+                    % (mod, pm['tests'], p, pm['failures'], pm['errors'], pm['skipped']))
+          passed = tot['tests'] - tot['failures'] - tot['errors'] - tot['skipped']
+          print('TOTAL: run=%d passed=%d failures=%d errors=%d skipped=%d'
+                % (tot['tests'], passed, tot['failures'], tot['errors'], tot['skipped']))
+
+      - name: Upload jetty-http jars
+        if: matrix.leg == 'http'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jetty-http
+          path: |
+            jetty-http/target/jetty-http-9.4.58.v20250814.jar
+            jetty-http/target/jetty-http-9.4.58.v20250814-tests.jar
+          if-no-files-found: error
